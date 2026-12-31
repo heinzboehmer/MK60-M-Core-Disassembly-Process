@@ -124,7 +124,7 @@ e46-mk60-tool mfg-exec-routine \
 e46-mk60-tool mfg-exec-routine \
   --asm-file bench/examples/asm/flash_size_probe.asm      # Detect 256 / 384 / 512 KB flash + CMFR islands
 e46-mk60-tool sbl-endurance-test --block 5 --cycles 100 \
-  --csv endurance.csv --no-rbl --stage0 --can             # Bench CMFR endurance stress test on a sacrificial block
+  --csv endurance.csv --no-rbl --stage0 --can --restore-block  # Bench CMFR endurance stress test on a sacrificial block
 e46-mk60-tool masm --asm "movi r2, 0x55; jmp r15"         # Offline: assemble M-CORE instructions to hex
 ```
 

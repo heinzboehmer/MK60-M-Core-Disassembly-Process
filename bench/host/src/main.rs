@@ -514,6 +514,11 @@ enum Cmd {
         /// Keep running remaining cycles even after a cycle reports ERR_ERASE / ERR_PROG / ERR_VERIFY / perr != 0.
         #[arg(long)]
         continue_on_error: bool,
+        /// Snapshot the target block's original 32 KB before Cycle 1 and restore + verify it before exiting
+        /// (including on Ctrl-C), so modules with boot code in the target block (e.g. stock 805.3) stay bootable
+        /// across test batches. Adds +1 P/E cycle per session.
+        #[arg(long)]
+        restore_block: bool,
         #[arg(long, default_value_t = 500)]
         off_ms: u64,
         #[arg(long, default_value_t = 10000)]
@@ -635,6 +640,23 @@ fn cli_flash_fw(port_override: Option<&str>, no_backup: bool) -> Result<()> {
     }
     println!("Tap RST (or replug USB) to boot the new firmware.");
     Ok(())
+}
+
+#[cfg(all(feature = "dev-tools", unix))]
+fn install_graceful_sigint() {
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    extern "C" fn on_sigint(_sig: i32) {
+        ops::request_cancel();
+        // Restore SIG_DFL (0) so a second Ctrl-C exits immediately if the link is wedged.
+        unsafe {
+            signal(2 /* SIGINT */, 0);
+        }
+    }
+    unsafe {
+        signal(2 /* SIGINT */, on_sigint as *const () as usize);
+    }
 }
 
 fn main() -> Result<()> {
@@ -1092,9 +1114,13 @@ fn main() -> Result<()> {
             stage0,
             can,
             continue_on_error,
+            restore_block,
             off_ms,
             threshold_mv,
         } => {
+            ops::reset_cancel();
+            #[cfg(unix)]
+            install_graceful_sigint();
             rbl::sbl_endurance_test_op(
                 &mut br,
                 block,
@@ -1107,6 +1133,7 @@ fn main() -> Result<()> {
                 no_rbl,
                 stage0,
                 continue_on_error,
+                restore_block,
                 &mut log,
             )?;
         }

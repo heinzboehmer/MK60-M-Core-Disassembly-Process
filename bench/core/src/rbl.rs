@@ -6985,6 +6985,11 @@ fn sanitize_csv_status(s: &str) -> String {
 /// cycle; 100% of all main + parity cells exercised every 2 cycles), verifies full-block IEEE CRC32
 /// and hardware parity errors (`CRC_BLOCK`), and appends a flushed telemetry row to `csv_path`.
 ///
+/// When `restore_block` is true, snapshots the original 32 KB of `block` (CRC32 + `perr == 0`
+/// verified) in host RAM before Cycle 1 and restores + verifies it before closing the SBL session
+/// (including after early stop / Ctrl-C) so modules whose target block holds boot code (e.g. stock
+/// `805.3`) remain bootable between test batches.
+///
 /// Hard-refuses Block `0` and Block `8` (shadow rows), the RBL home block (`num_blocks - 2`),
 /// and the last block (`num_blocks - 1`, `PROT`/`PMNL`).
 #[allow(clippy::too_many_arguments)]
@@ -7000,6 +7005,7 @@ pub fn sbl_endurance_test_op(
     skip_rbl_knock: bool,
     allow_stage0: bool,
     continue_on_error: bool,
+    restore_block: bool,
     sink: Sink,
 ) -> Result<()> {
     use std::io::Write;
@@ -7094,12 +7100,40 @@ pub fn sbl_endurance_test_op(
     let block_base = (block as u32) << 15;
     let end_cycle = start_cycle + cycles - 1;
 
+    // Optional pre-test snapshot for --restore-block (verified against hardware CRC_BLOCK before any erase)
+    let orig_block: Option<(Vec<u8>, u32, bool)> = if restore_block {
+        sess.log(format!(
+            "sbl-endurance-test (--restore-block): snapshotting original 32 KB of Block {block} (0x{block_base:06X}..0x{:06X})...",
+            block_base + 0x7FFF
+        ));
+        let mut buf = Vec::with_capacity(32768);
+        for chunk_idx in 0u32..128 {
+            let addr = block_base + chunk_idx * 256;
+            let part = sess.read_mem(addr, 256)?;
+            buf.extend_from_slice(&part);
+        }
+        let snap_crc = ieee_crc32(&buf);
+        let (live_crc, live_perr) = sess.crc_block(block)?;
+        ensure!(
+            live_crc == snap_crc && live_perr == 0,
+            "sbl-endurance-test (--restore-block): pre-test snapshot verification failed (read CRC=0x{snap_crc:08X}, MCU CRC_BLOCK=0x{live_crc:08X}, perr={live_perr}) — aborting before any erase!"
+        );
+        let all_ff = buf.iter().all(|&b| b == 0xFF);
+        sess.log(format!(
+            "  Snapshot verified (CRC=0x{snap_crc:08X}, perr=0, all_ff={all_ff}); will restore Block {block} before exit."
+        ));
+        Some((buf, snap_crc, all_ff))
+    } else {
+        None
+    };
+
     sess.log(format!(
-        "sbl-endurance-test: Block {block} (0x{block_base:06X}..0x{:06X}), {} KB flash, {} KB SRAM, {:?}, cycles {start_cycle}..={end_cycle} -> {}",
+        "sbl-endurance-test: Block {block} (0x{block_base:06X}..0x{:06X}), {} KB flash, {} KB SRAM, {:?}, cycles {start_cycle}..={end_cycle}{} -> {}",
         block_base + 0x7FFF,
         sess.flash_size / 1024,
         sess.sram_size / 1024,
         sess.transport,
+        if restore_block { ", restore-block=ON" } else { "" },
         csv_path.display()
     ));
 
@@ -7107,10 +7141,12 @@ pub fn sbl_endurance_test_op(
     let mut ok_count = 0u32;
     let mut fail_count = 0u32;
     let mut first_err: Option<anyhow::Error> = None;
+    let mut any_erased = false;
+    let mut last_link_alive = true;
 
     for cycle in start_cycle..=end_cycle {
         if ops::cancel_requested() {
-            sess.log(format!("sbl-endurance-test: cancelled before cycle {cycle}."));
+            sess.log(format!("sbl-endurance-test: stop requested before cycle {cycle} — finishing cleanly..."));
             break;
         }
 
@@ -7154,6 +7190,7 @@ pub fn sbl_endurance_test_op(
         let mut cyc_err: Option<anyhow::Error> = None;
 
         // 1) Erase full 32 KB block (main + parity arrays)
+        any_erased = true;
         let t_er = Instant::now();
         match sess.erase_block(block, 0, 0) {
             Ok((pm, pp, _sh)) => {
@@ -7263,6 +7300,7 @@ pub fn sbl_endurance_test_op(
             Ok(p) => (p.asic_kicks, p.fault_pc, true),
             Err(_) => (0, 0, false),
         };
+        last_link_alive = link_alive;
         let cycle_total_ms = cyc_t0.elapsed().as_millis();
 
         writeln!(
@@ -7293,6 +7331,65 @@ pub fn sbl_endurance_test_op(
         }
     }
 
+    let mut restore_err: Option<anyhow::Error> = None;
+    if let Some((orig_bytes, orig_crc, was_all_ff)) = orig_block {
+        if any_erased {
+            if !last_link_alive {
+                let msg = format!(
+                    "sbl-endurance-test (--restore-block): SBL link was lost — CANNOT restore original Block {block}!"
+                );
+                sess.log(msg.clone());
+                restore_err = Some(anyhow!("{msg}"));
+            } else {
+                sess.log(format!(
+                    "sbl-endurance-test (--restore-block): restoring original 32 KB to Block {block} (CRC=0x{orig_crc:08X})..."
+                ));
+                let t_rest = Instant::now();
+                let res: Result<()> = (|| {
+                    let (em, ep, _) = sess.erase_block(block, 0, 0)?;
+                    let ff = sess.check_ff(block)?;
+                    ensure!(
+                        ff == 0xFFFF_FFFF,
+                        "restore CHECK_FF({block}) failed at +0x{ff:04X}"
+                    );
+                    let mut r_pp = 0u32;
+                    let mut r_pm = 0u32;
+                    if !was_all_ff {
+                        for chunk_idx in 0u32..(32768 / SBL_BUF_SIZE as u32) {
+                            let off = (chunk_idx as usize) * SBL_BUF_SIZE;
+                            let slice = &orig_bytes[off..off + SBL_BUF_SIZE];
+                            let crc = sess.load_buf(0, slice)?;
+                            let (pp, pm) = sess.prog_buf(
+                                block_base + off as u32,
+                                SBL_BUF_SIZE as u16,
+                                crc,
+                                0,
+                            )?;
+                            r_pp += pp as u32;
+                            r_pm += pm as u32;
+                        }
+                    }
+                    let (got_crc, got_perr) = sess.crc_block(block)?;
+                    ensure!(
+                        got_crc == orig_crc && got_perr == 0,
+                        "restore verify FAILED (got CRC=0x{got_crc:08X} perr={got_perr}, exp CRC=0x{orig_crc:08X} perr=0)"
+                    );
+                    sess.log(format!(
+                        "  RESTORE OK: Block {block} restored bit-for-bit (CRC=0x{orig_crc:08X}, perr=0; erase={em}m/{ep}p, prog={r_pm}m/{r_pp}p, {:.2}s; note: +1 P/E cycle beyond CSV).",
+                        t_rest.elapsed().as_secs_f32()
+                    ));
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    sess.log(format!(
+                        "  RESTORE FAILED for Block {block}: {e} (module may not boot after power cycle!)"
+                    ));
+                    restore_err = Some(anyhow!("--restore-block failed on Block {block}: {e}"));
+                }
+            }
+        }
+    }
+
     sess.log(format!(
         "sbl-endurance-test DONE: ok={ok_count}, fail={fail_count}, elapsed={:.1}s, retries=[{}], csv={}",
         run_t0.elapsed().as_secs_f64(),
@@ -7301,6 +7398,9 @@ pub fn sbl_endurance_test_op(
     ));
     sess.close();
 
+    if let Some(err) = restore_err {
+        return Err(err);
+    }
     if let Some(err) = first_err {
         if !continue_on_error {
             return Err(err);
